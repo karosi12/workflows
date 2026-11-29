@@ -11,7 +11,7 @@ inputs have defaults.
 | [`python.yml`](.github/workflows/python.yml) | Install, lint, test a Python project (optionally against MySQL); build and scan its Docker image |
 | [`ecr-push.yml`](.github/workflows/ecr-push.yml) | Build, scan and push an image to Amazon ECR |
 | [`ecs-deploy.yml`](.github/workflows/ecs-deploy.yml) | Deploy an image to an Amazon ECS service, or roll back to the previous one |
-| [`terraform.yml`](.github/workflows/terraform.yml) | `terraform plan` (fmt, validate, plan to the job summary) or `apply` |
+| [`terraform.yml`](.github/workflows/terraform.yml) | `terraform plan` (fmt, validate, plan to the job summary), `apply`, or an approved `destroy` |
 
 GitHub only runs reusable workflows from the `.github/workflows/` folder at the root of a
 repository, so this folder is its own repository. Replace `<owner>` below with the account
@@ -205,14 +205,17 @@ to bootstrap with Terraform), pass that tag as `placeholder-image-tag`.
 
 | Input | Type | Default | Description |
 | --- | --- | --- | --- |
-| `command` | string | required | `plan` or `apply` |
-| `environment` | string | required | Name on the job; GitHub environment for `apply` |
+| `command` | string | required | `plan`, `apply` or `destroy` |
+| `environment` | string | required | Name on the job; GitHub environment for `apply` and `destroy` |
+| `github-environment` | string | `''` | GitHub environment for `apply`/`destroy` if not `environment`, e.g. `destroy-production` |
 | `working-directory` | string | `.` | Root module |
 | `fmt-directory` | string | `.` | `terraform fmt -check -recursive` during plan; empty skips it |
 | `var-file` | string | `''` | Relative to `working-directory` |
 | `backend-config` | string | `''` | One file or `key=value` per line, passed to `terraform init` |
 | `aws-region` | string | `''` | |
 | `role-to-assume` | string | `''` | Empty skips AWS credentials, e.g. for other clouds or no backend |
+| `plan-role-to-assume` | string | `''` | `destroy` only: role for the review plan; defaults to `role-to-assume` |
+| `destroy-vars` | string | `''` | `destroy` only: `key=value` per line, applied before destroying (e.g. deletion protection off) |
 | `terraform-version` | string | `1.16.1` | |
 | `runs-on` | string | `ubuntu-latest` | |
 
@@ -222,6 +225,36 @@ plan to review is the one posted by the pull request's `plan` job.
 Give the plan role read-only access and keep it away from secret values, since it runs code
 from pull requests. With an S3 backend it also needs `s3:PutObject` and `s3:DeleteObject` on
 the `.tflock` file.
+
+`destroy` runs two jobs. **Destroy plan** runs `terraform plan -destroy` and posts it to the
+job summary, without an environment. **Destroy** waits for the environment's reviewers,
+applies `destroy-vars` if given, then plans the destroy again and applies it. Use a separate
+GitHub environment for destroys (via `github-environment`) with its own required reviewers,
+so an environment you deploy to freely still needs approval to delete. Shares a
+concurrency group with `apply`, so the two never overlap.
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      environment: { type: choice, options: [staging, production] }
+
+jobs:
+  destroy:
+    if: github.ref == 'refs/heads/main'
+    permissions: { contents: read, id-token: write }
+    uses: <owner>/workflows/.github/workflows/terraform.yml@v1
+    with:
+      command: destroy
+      environment: ${{ inputs.environment }}
+      github-environment: destroy-${{ inputs.environment }}
+      var-file: ${{ inputs.environment }}.tfvars
+      destroy-vars: |
+        deletion_protection=false
+      aws-region: eu-west-1
+      plan-role-to-assume: arn:aws:iam::123456789012:role/ci-terraform-plan
+      role-to-assume: arn:aws:iam::123456789012:role/ci-terraform-${{ inputs.environment }}
+```
 
 ## Repo access
 

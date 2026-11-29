@@ -1,8 +1,12 @@
-name: Terraform plan or apply (reusable)
+name: Terraform plan, apply or destroy (reusable)
 
 # `command: plan` runs fmt check, validate and plan, and writes the plan to the job summary.
 # `command: apply` runs in a GitHub environment (so its protection rules apply) and plans
 # and applies in the same job.
+# `command: destroy` runs two jobs. The first writes a destroy plan to its job summary,
+# using `plan-role-to-assume` if given. The second runs in the GitHub environment, so a
+# reviewer can read that plan before approving it. It optionally applies `destroy-vars`
+# first (e.g. to turn off deletion protection), then plans the destroy again and applies it.
 #
 # Works with any backend: pass backend settings as `backend-config`, one file or key=value
 # per line. AWS credentials are set up only when `role-to-assume` is given.
@@ -26,13 +30,17 @@ on:
   workflow_call:
     inputs:
       command:
-        description: plan or apply
+        description: plan, apply or destroy
         type: string
         required: true
       environment:
-        description: Name shown on the job, and the GitHub environment used by apply
+        description: Name shown on the job, and the GitHub environment used by apply and destroy
         type: string
         required: true
+      github-environment:
+        description: GitHub environment for apply and destroy, if different from `environment`
+        type: string
+        default: ''
       working-directory:
         description: Terraform root module, relative to the repo root
         type: string
@@ -54,6 +62,16 @@ on:
         default: ''
       role-to-assume:
         description: IAM role ARN assumed through GitHub OIDC. Empty skips AWS credentials
+        type: string
+        default: ''
+      plan-role-to-assume:
+        description: Role for the destroy command's review plan. Defaults to `role-to-assume`
+        type: string
+        default: ''
+      destroy-vars:
+        description: >-
+          destroy only. key=value per line, applied with `terraform apply` before the
+          destroy, e.g. to turn off deletion protection. Empty skips that apply
         type: string
         default: ''
       terraform-version:
@@ -146,7 +164,7 @@ jobs:
     name: Apply (${{ inputs.environment }})
     if: inputs.command == 'apply'
     runs-on: ${{ inputs.runs-on }}
-    environment: ${{ inputs.environment }}
+    environment: ${{ inputs.github-environment || inputs.environment }}
     concurrency:
       group: terraform-apply-${{ inputs.working-directory }}-${{ inputs.environment }}
       cancel-in-progress: false
@@ -194,3 +212,149 @@ jobs:
 
       - name: Apply
         run: terraform apply -input=false -no-color -lock-timeout=5m tfplan
+
+  destroy-plan:
+    name: Destroy plan (${{ inputs.environment }})
+    if: inputs.command == 'destroy'
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      BACKEND_CONFIG: ${{ inputs.backend-config }}
+      VAR_FILE: ${{ inputs.var-file }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        if: (inputs.plan-role-to-assume || inputs.role-to-assume) != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.plan-role-to-assume || inputs.role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Init
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"   # trim leading whitespace
+            line="${line%"${line##*[![:space:]]}"}"   # trim trailing whitespace
+            if [ -n "$line" ]; then args+=("-backend-config=$line"); fi
+          done <<< "$BACKEND_CONFIG"
+          terraform init -input=false "${args[@]}"
+
+      - name: Destroy plan
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$VAR_FILE" ]; then args+=("-var-file=$VAR_FILE"); fi
+          terraform plan -destroy -input=false -no-color -lock-timeout=5m "${args[@]}" -out=tfplan
+
+      - name: Write plan to job summary
+        if: always()
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          DESTROY_VARS: ${{ inputs.destroy-vars }}
+        run: |
+          [ -f tfplan ] || exit 0
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "### :warning: Terraform destroy plan: \`$ENVIRONMENT\`"
+            echo
+            grep -E '^(Plan:|No changes\.)' plan.txt || true
+            if [ -n "$DESTROY_VARS" ]; then
+              echo
+              echo "Before destroying, the approved job first applies:"
+              echo '```'
+              echo "$DESTROY_VARS"
+              echo '```'
+            fi
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            head -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  destroy:
+    name: Destroy (${{ inputs.environment }})
+    if: inputs.command == 'destroy'
+    needs: destroy-plan
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.github-environment || inputs.environment }}
+    # Same group as apply, so an apply and a destroy never run at once.
+    concurrency:
+      group: terraform-apply-${{ inputs.working-directory }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      BACKEND_CONFIG: ${{ inputs.backend-config }}
+      VAR_FILE: ${{ inputs.var-file }}
+      DESTROY_VARS: ${{ inputs.destroy-vars }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        if: inputs.role-to-assume != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Init
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"   # trim leading whitespace
+            line="${line%"${line##*[![:space:]]}"}"   # trim trailing whitespace
+            if [ -n "$line" ]; then args+=("-backend-config=$line"); fi
+          done <<< "$BACKEND_CONFIG"
+          terraform init -input=false "${args[@]}"
+
+      - name: Apply destroy-vars
+        if: inputs.destroy-vars != ''
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$VAR_FILE" ]; then args+=("-var-file=$VAR_FILE"); fi
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [ -n "$line" ]; then args+=("-var=$line"); fi
+          done <<< "$DESTROY_VARS"
+          terraform apply -input=false -no-color -lock-timeout=5m -auto-approve "${args[@]}"
+
+      - name: Destroy
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$VAR_FILE" ]; then args+=("-var-file=$VAR_FILE"); fi
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            line="${line%"${line##*[![:space:]]}"}"
+            if [ -n "$line" ]; then args+=("-var=$line"); fi
+          done <<< "$DESTROY_VARS"
+          terraform plan -destroy -input=false -no-color -lock-timeout=5m "${args[@]}" -out=tfplan
+          terraform apply -input=false -no-color -lock-timeout=5m tfplan
