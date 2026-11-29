@@ -89,6 +89,11 @@ so no AWS keys are stored in GitHub. For each one:
   environment presents `repo:<owner>/<repo>:environment:<name>`, so a production role can
   require the production environment, and with it its required reviewers. Pull requests
   present `repo:<owner>/<repo>:pull_request`, and pushes `repo:<owner>/<repo>:ref:refs/heads/<branch>`.
+- Newer repositories put numeric IDs in the subject: `repo:<owner>@<owner-id>/<repo>@<repo-id>:...`
+  (get them from `https://api.github.com/repos/<owner>/<repo>`, fields `.owner.id` and
+  `.id`). If `Could not assume role with OIDC` appears, check the subject GitHub actually
+  sent: CloudTrail logs each rejected `AssumeRoleWithWebIdentity` call with it as
+  `userIdentity.userName`.
 
 ## Reference
 
