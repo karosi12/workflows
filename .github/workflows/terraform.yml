@@ -1,0 +1,196 @@
+name: Terraform plan or apply (reusable)
+
+# `command: plan` runs fmt check, validate and plan, and writes the plan to the job summary.
+# `command: apply` runs in a GitHub environment (so its protection rules apply) and plans
+# and applies in the same job.
+#
+# Works with any backend: pass backend settings as `backend-config`, one file or key=value
+# per line. AWS credentials are set up only when `role-to-assume` is given.
+#
+#   jobs:
+#     plan:
+#       permissions: { contents: read, id-token: write }
+#       uses: <owner>/workflows/.github/workflows/terraform.yml@v1
+#       with:
+#         command: plan
+#         environment: staging
+#         working-directory: infra
+#         var-file: staging.tfvars
+#         backend-config: |
+#           staging.backend.hcl
+#           bucket=my-state-bucket
+#         aws-region: eu-west-1
+#         role-to-assume: arn:aws:iam::123456789012:role/ci-terraform-plan
+
+on:
+  workflow_call:
+    inputs:
+      command:
+        description: plan or apply
+        type: string
+        required: true
+      environment:
+        description: Name shown on the job, and the GitHub environment used by apply
+        type: string
+        required: true
+      working-directory:
+        description: Terraform root module, relative to the repo root
+        type: string
+        default: '.'
+      fmt-directory:
+        description: Checked recursively by terraform fmt during plan. Empty skips the check
+        type: string
+        default: '.'
+      var-file:
+        description: Relative to working-directory. Empty passes no var file
+        type: string
+        default: ''
+      backend-config:
+        description: Passed to terraform init as -backend-config, one file or key=value per line
+        type: string
+        default: ''
+      aws-region:
+        type: string
+        default: ''
+      role-to-assume:
+        description: IAM role ARN assumed through GitHub OIDC. Empty skips AWS credentials
+        type: string
+        default: ''
+      terraform-version:
+        type: string
+        default: '1.16.1'
+      runs-on:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  plan:
+    name: Plan (${{ inputs.environment }})
+    if: inputs.command == 'plan'
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      BACKEND_CONFIG: ${{ inputs.backend-config }}
+      VAR_FILE: ${{ inputs.var-file }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Format check
+        if: inputs.fmt-directory != ''
+        working-directory: ${{ inputs.fmt-directory }}
+        run: terraform fmt -check -recursive -diff
+
+      - name: Configure AWS credentials
+        if: inputs.role-to-assume != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Init
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"   # trim leading whitespace
+            line="${line%"${line##*[![:space:]]}"}"   # trim trailing whitespace
+            if [ -n "$line" ]; then args+=("-backend-config=$line"); fi
+          done <<< "$BACKEND_CONFIG"
+          terraform init -input=false "${args[@]}"
+
+      - name: Validate
+        run: terraform validate -no-color
+
+      - name: Plan
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$VAR_FILE" ]; then args+=("-var-file=$VAR_FILE"); fi
+          terraform plan -input=false -no-color -lock-timeout=5m "${args[@]}" -out=tfplan
+
+      - name: Write plan to job summary
+        if: always()
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          [ -f tfplan ] || exit 0
+          terraform show -no-color tfplan > plan.txt
+          {
+            echo "### Terraform plan: \`$ENVIRONMENT\`"
+            echo
+            grep -E '^(Plan:|No changes\.)' plan.txt || true
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            head -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  apply:
+    name: Apply (${{ inputs.environment }})
+    if: inputs.command == 'apply'
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ inputs.working-directory }}-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      BACKEND_CONFIG: ${{ inputs.backend-config }}
+      VAR_FILE: ${{ inputs.var-file }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform-version }}
+          terraform_wrapper: false
+
+      - name: Configure AWS credentials
+        if: inputs.role-to-assume != ''
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Init
+        run: |
+          set -euo pipefail
+          args=()
+          while IFS= read -r line; do
+            line="${line#"${line%%[![:space:]]*}"}"   # trim leading whitespace
+            line="${line%"${line##*[![:space:]]}"}"   # trim trailing whitespace
+            if [ -n "$line" ]; then args+=("-backend-config=$line"); fi
+          done <<< "$BACKEND_CONFIG"
+          terraform init -input=false "${args[@]}"
+
+      - name: Plan
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "$VAR_FILE" ]; then args+=("-var-file=$VAR_FILE"); fi
+          terraform plan -input=false -no-color -lock-timeout=5m "${args[@]}" -out=tfplan
+
+      - name: Apply
+        run: terraform apply -input=false -no-color -lock-timeout=5m tfplan

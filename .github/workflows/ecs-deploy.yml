@@ -1,0 +1,246 @@
+name: Amazon ECS deploy or rollback (reusable)
+
+# Deploys an image to an ECS service, or rolls it back to the image that ran before.
+#
+#   1. Copies the latest task definition revision of the service's family (so changes made
+#      by Terraform or another tool are kept), swaps in the image and registers it.
+#   2. Points the service at the new revision and waits for it to become stable.
+#   3. Fails if the ECS deployment circuit breaker rolled the service back.
+#   4. If `release-parameter-prefix` is set, records the image that ran before as
+#      `<prefix>/previous-image` and the new one as `<prefix>/current-image` in SSM.
+#
+# Leave `image` empty to roll back to `<prefix>/previous-image`. Rolling back twice swaps
+# back to the image you rolled back from.
+#
+#   jobs:
+#     deploy:
+#       permissions: { contents: read, id-token: write }
+#       uses: <owner>/workflows/.github/workflows/ecs-deploy.yml@v1
+#       with:
+#         environment: production
+#         aws-region: eu-west-1
+#         role-to-assume: arn:aws:iam::123456789012:role/ci-deploy-production
+#         cluster: production
+#         service: api
+#         release-parameter-prefix: /releases/production/api
+#         image: ${{ needs.push.outputs.image }}
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub environment for the job (protection rules, OIDC subject)
+        type: string
+        required: true
+      aws-region:
+        type: string
+        required: true
+      role-to-assume:
+        description: IAM role ARN allowed to deploy the service, assumed through GitHub OIDC
+        type: string
+        required: true
+      cluster:
+        type: string
+        required: true
+      service:
+        type: string
+        required: true
+      container-name:
+        description: Container whose image is replaced. Defaults to the service name
+        type: string
+        default: ''
+      image:
+        description: Full image reference to deploy. Empty rolls back to <prefix>/previous-image
+        type: string
+        default: ''
+      release-parameter-prefix:
+        description: >-
+          SSM Parameter Store path for the current/previous image, e.g. /releases/production/api.
+          Empty records nothing, and rollback then needs an explicit image
+        type: string
+        default: ''
+      placeholder-image-tag:
+        description: >-
+          Tag of a bootstrap image that was never built (e.g. the one an IaC tool puts in the
+          first task definition). It is never recorded as a rollback target
+        type: string
+        default: ''
+      wait-minutes:
+        description: How long to wait for the service to become stable
+        type: number
+        default: 10
+      runs-on:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: ${{ inputs.image == '' && 'Roll back' || 'Deploy' }} ${{ inputs.service }} (${{ inputs.environment }})
+    runs-on: ${{ inputs.runs-on }}
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: ecs-deploy-${{ inputs.cluster }}-${{ inputs.service }}
+      cancel-in-progress: false
+    env:
+      CLUSTER: ${{ inputs.cluster }}
+      SERVICE: ${{ inputs.service }}
+      CONTAINER: ${{ inputs.container-name || inputs.service }}
+      PREFIX: ${{ inputs.release-parameter-prefix }}
+      REQUESTED_IMAGE: ${{ inputs.image }}
+
+    steps:
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.role-to-assume }}
+          aws-region: ${{ inputs.aws-region }}
+
+      - name: Resolve target image
+        id: target
+        run: |
+          set -euo pipefail
+
+          running_td=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          if [ -z "$running_td" ] || [ "$running_td" = "None" ]; then
+            echo "::error::Service $SERVICE not found in cluster $CLUSTER."
+            exit 1
+          fi
+
+          running=$(aws ecs describe-task-definition --task-definition "$running_td" --output json)
+          family=$(jq -r '.taskDefinition.family' <<<"$running")
+          running_image=$(jq -r --arg c "$CONTAINER" \
+            '.taskDefinition.containerDefinitions[] | select(.name == $c) | .image' <<<"$running")
+
+          if [ -n "$REQUESTED_IMAGE" ]; then
+            mode=deploy
+            target="$REQUESTED_IMAGE"
+          else
+            mode=rollback
+            if [ -z "$PREFIX" ]; then
+              echo "::error::Rollback needs release-parameter-prefix, or pass the image to deploy."
+              exit 1
+            fi
+            target=$(aws ssm get-parameter --name "$PREFIX/previous-image" \
+              --query Parameter.Value --output text 2>/dev/null || true)
+            if [ -z "$target" ]; then
+              echo "::error::No previous image recorded at $PREFIX/previous-image. Pass the image to deploy instead."
+              exit 1
+            fi
+          fi
+
+          echo "Running: $running_image"
+          echo "Target:  $target ($mode)"
+          {
+            echo "mode=$mode"
+            echo "family=$family"
+            echo "running-image=$running_image"
+            echo "image=$target"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Register task definition
+        id: register
+        env:
+          FAMILY: ${{ steps.target.outputs.family }}
+          IMAGE: ${{ steps.target.outputs.image }}
+        run: |
+          set -euo pipefail
+
+          latest=$(aws ecs describe-task-definition --task-definition "$FAMILY" --output json)
+          if ! jq -e --arg c "$CONTAINER" 'any(.taskDefinition.containerDefinitions[]; .name == $c)' <<<"$latest" >/dev/null; then
+            echo "::error::Container $CONTAINER not found in task definition family $FAMILY."
+            exit 1
+          fi
+
+          new_def=$(jq --arg c "$CONTAINER" --arg img "$IMAGE" '
+            .taskDefinition
+            | .containerDefinitions |= map(if .name == $c then .image = $img else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes,
+                  .compatibilities, .registeredAt, .registeredBy, .deregisteredAt)
+          ' <<<"$latest")
+
+          arn=$(aws ecs register-task-definition --cli-input-json "$new_def" \
+            --query 'taskDefinition.taskDefinitionArn' --output text)
+          echo "Registered $arn"
+          echo "arn=$arn" >> "$GITHUB_OUTPUT"
+
+      - name: Update service and wait for it to stabilise
+        env:
+          TASK_DEFINITION: ${{ steps.register.outputs.arn }}
+          WAIT_MINUTES: ${{ inputs.wait-minutes }}
+        run: |
+          set -euo pipefail
+
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$TASK_DEFINITION" >/dev/null
+
+          # Stable = a single deployment left, running the desired number of tasks.
+          deadline=$((SECONDS + WAIT_MINUTES * 60))
+          while :; do
+            read -r deployments running desired < <(aws ecs describe-services \
+              --cluster "$CLUSTER" --services "$SERVICE" \
+              --query 'services[0].[length(deployments), runningCount, desiredCount]' --output text)
+            echo "deployments=$deployments running=$running desired=$desired"
+            if [ "$deployments" = "1" ] && [ "$running" = "$desired" ]; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::$SERVICE did not stabilise within $WAIT_MINUTES minutes. Check the service events and logs."
+              exit 1
+            fi
+            sleep 15
+          done
+
+          # The circuit breaker rolls a failing deployment back on its own, and the service
+          # still reaches "stable" afterwards, on the old revision.
+          current=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].taskDefinition' --output text)
+          if [ "$current" != "$TASK_DEFINITION" ]; then
+            echo "::error::The new tasks failed health checks and ECS rolled $SERVICE back to $current."
+            aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+              --query 'services[0].events[:10].[createdAt,message]' --output text
+            exit 1
+          fi
+
+      - name: Record release
+        if: inputs.release-parameter-prefix != ''
+        env:
+          RUNNING_IMAGE: ${{ steps.target.outputs.running-image }}
+          IMAGE: ${{ steps.target.outputs.image }}
+          PLACEHOLDER_TAG: ${{ inputs.placeholder-image-tag }}
+        run: |
+          set -euo pipefail
+
+          is_placeholder=false
+          if [ -n "$PLACEHOLDER_TAG" ] && [[ "$RUNNING_IMAGE" == *":$PLACEHOLDER_TAG" ]]; then
+            is_placeholder=true
+          fi
+
+          if [ "$RUNNING_IMAGE" != "$IMAGE" ] && [ "$is_placeholder" = false ]; then
+            aws ssm put-parameter --name "$PREFIX/previous-image" --value "$RUNNING_IMAGE" \
+              --type String --overwrite >/dev/null
+          fi
+          aws ssm put-parameter --name "$PREFIX/current-image" --value "$IMAGE" \
+            --type String --overwrite >/dev/null
+
+      - name: Summary
+        env:
+          MODE: ${{ steps.target.outputs.mode }}
+          RUNNING_IMAGE: ${{ steps.target.outputs.running-image }}
+          IMAGE: ${{ steps.target.outputs.image }}
+          TASK_DEFINITION: ${{ steps.register.outputs.arn }}
+          ENVIRONMENT: ${{ inputs.environment }}
+        run: |
+          {
+            echo "### ${MODE^} of \`$SERVICE\` to \`$ENVIRONMENT\` succeeded"
+            echo
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| Before | \`$RUNNING_IMAGE\` |"
+            echo "| Now | \`$IMAGE\` |"
+            echo "| Task definition | \`$TASK_DEFINITION\` |"
+          } >> "$GITHUB_STEP_SUMMARY"

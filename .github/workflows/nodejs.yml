@@ -1,0 +1,176 @@
+name: Node.js CI (reusable)
+
+# Install, lint, test and build a Node.js project, then optionally build and scan its
+# Docker image. Every command is an input, and an empty command skips its step.
+#
+#   jobs:
+#     ci:
+#       uses: <owner>/workflows/.github/workflows/nodejs.yml@v1
+#       with:
+#         working-directory: services/api
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        description: Directory of the project, relative to the repo root
+        type: string
+        default: '.'
+      node-version:
+        type: string
+        default: '22'
+      cache:
+        description: Package manager cache for actions/setup-node (npm, yarn, pnpm). Empty disables it
+        type: string
+        default: npm
+      cache-dependency-path:
+        description: Lock file for the cache. Defaults to <working-directory>/package-lock.json
+        type: string
+        default: ''
+      install-command:
+        type: string
+        default: npm ci
+      lint-command:
+        type: string
+        default: npm run lint
+      test-command:
+        type: string
+        default: npm test
+      build-command:
+        description: e.g. npm run build. Empty skips the step
+        type: string
+        default: ''
+      mysql-database:
+        description: Start MySQL for the tests and create this database. Empty starts no MySQL
+        type: string
+        default: ''
+      mysql-version:
+        type: string
+        default: '8.4'
+      docker-build:
+        description: Build the Docker image after the tests
+        type: boolean
+        default: true
+      dockerfile:
+        description: Dockerfile path. Defaults to <working-directory>/Dockerfile
+        type: string
+        default: ''
+      image-name:
+        description: Local image tag and build cache scope. Defaults to the directory name (or repo name)
+        type: string
+        default: ''
+      scan:
+        description: Scan the built image with Trivy and fail on findings with a fix
+        type: boolean
+        default: true
+      scan-severity:
+        type: string
+        default: HIGH,CRITICAL
+      runs-on:
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Lint, test, build
+    runs-on: ${{ inputs.runs-on }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+
+    # A service whose image is an empty string is not started.
+    services:
+      mysql:
+        image: ${{ inputs.mysql-database != '' && format('mysql:{0}', inputs.mysql-version) || '' }}
+        env:
+          MYSQL_ROOT_PASSWORD: root
+          MYSQL_DATABASE: ${{ inputs.mysql-database }}
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=30
+
+    # Where the MySQL container listens. Harmless when it isn't started.
+    env:
+      DB_HOST: 127.0.0.1
+      DB_PORT: '3306'
+      DB_NAME: ${{ inputs.mysql-database }}
+      DB_USER: root
+      DB_PASSWORD: root
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: ${{ inputs.cache }}
+          cache-dependency-path: >-
+            ${{ inputs.cache != '' && (inputs.cache-dependency-path
+            || format('{0}/package-lock.json', inputs.working-directory)) || '' }}
+
+      - name: Install dependencies
+        if: inputs.install-command != ''
+        run: ${{ inputs.install-command }}
+
+      - name: Lint
+        if: inputs.lint-command != ''
+        run: ${{ inputs.lint-command }}
+
+      - name: Test
+        if: inputs.test-command != ''
+        run: ${{ inputs.test-command }}
+
+      - name: Build
+        if: inputs.build-command != ''
+        run: ${{ inputs.build-command }}
+
+      - name: Compute image name
+        id: image
+        if: inputs.docker-build
+        env:
+          IMAGE_NAME: ${{ inputs.image-name }}
+          WORKDIR: ${{ inputs.working-directory }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          name="$IMAGE_NAME"
+          if [ -z "$name" ]; then
+            if [ "$WORKDIR" = "." ]; then name="$REPO"; else name="$(basename "$WORKDIR")"; fi
+          fi
+          name="${name,,}"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "ref=$name:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        if: inputs.docker-build
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        if: inputs.docker-build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ inputs.working-directory }}
+          file: ${{ inputs.dockerfile || format('{0}/Dockerfile', inputs.working-directory) }}
+          load: true
+          tags: ${{ steps.image.outputs.ref }}
+          cache-from: type=gha,scope=${{ steps.image.outputs.name }}
+          cache-to: type=gha,mode=max,scope=${{ steps.image.outputs.name }}
+
+      - name: Scan image with Trivy
+        if: inputs.docker-build && inputs.scan
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.ref }}
+          format: table
+          severity: ${{ inputs.scan-severity }}
+          ignore-unfixed: true
+          vuln-type: os,library
+          exit-code: '1'
